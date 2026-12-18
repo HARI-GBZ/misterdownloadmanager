@@ -55,6 +55,118 @@ fn stacking(ctx: &egui::Context) -> bool {
         .unwrap_or(true)
 }
 
+/// Where the user last moved each kind of download window (#2728): its kind and its top left
+/// corner in screen pixels, as the settings keep them (`download_window_places`).
+type Places = Vec<(String, [i32; 2])>;
+
+const DOWNLOAD_PLACES: &str = "mdm-download-window-places";
+const DOWNLOAD_PLACES_MOVED: &str = "mdm-download-window-places-moved";
+
+/// The places the settings remember for the download windows (#2728), given by the main window
+/// each frame: taken once, then kept here as the user moves windows ([`moved_download_places`]).
+pub fn seed_download_places(ctx: &egui::Context, places: &[(String, [i32; 2])]) {
+    let id = egui::Id::unique(DOWNLOAD_PLACES);
+    if ctx.data(|d| d.get_temp::<Places>(id)).is_none() {
+        ctx.data_mut(|d| d.insert_temp(id, places.to_vec()));
+    }
+}
+
+/// The download windows' places, when the user moved one since the last call: for the settings.
+pub fn moved_download_places(ctx: &egui::Context) -> Option<Vec<(String, [i32; 2])>> {
+    let moved = egui::Id::unique(DOWNLOAD_PLACES_MOVED);
+    if !ctx
+        .data_mut(|d| d.remove_temp::<bool>(moved))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    ctx.data(|d| d.get_temp::<Places>(egui::Id::unique(DOWNLOAD_PLACES)))
+}
+
+/// Where a download window of `kind` was last moved to (screen pixels), if it ever was.
+fn remembered_place(ctx: &egui::Context, kind: &str) -> Option<Pos2> {
+    ctx.data(|d| d.get_temp::<Places>(egui::Id::unique(DOWNLOAD_PLACES)))?
+        .into_iter()
+        .find(|(k, _)| k == kind)
+        .map(|(_, [x, y])| egui::pos2(x as f32, y as f32))
+}
+
+fn remember_place(ctx: &egui::Context, kind: &str, at: Pos2) {
+    let at = [at.x.round() as i32, at.y.round() as i32];
+    ctx.data_mut(|d| {
+        let places = d.get_temp_mut_or_default::<Places>(egui::Id::unique(DOWNLOAD_PLACES));
+        match places.iter_mut().find(|(k, _)| k == kind) {
+            Some((_, kept)) => *kept = at,
+            None => places.push((kind.to_owned(), at)),
+        }
+        d.insert_temp(egui::Id::unique(DOWNLOAD_PLACES_MOVED), true);
+    });
+}
+
+/// The kind of download window `id` is, for [`remembered_place`]: its id without the download's
+/// number (`complete-12` → `complete`, `group-done-3` → `group-done`).
+fn download_kind(id: &str) -> &str {
+    id.trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end_matches('-')
+}
+
+/// How far (screen pixels) a download window must be from where it was to count as moved by the
+/// user: not a rounding of its place between scales.
+const MOVED_PX: f32 = 2.0;
+
+/// Download window `key` is at `at` (its top left corner, screen pixels) once placed: the first
+/// place seen is where MDM put it; a later one is where the user moved it (#2728), remembered for
+/// the next window of its kind, and its place in the stack follows it (the corner it left is
+/// free for the next one).
+fn note_download_window_at(ctx: &egui::Context, key: egui::Id, at: Pos2) {
+    let Some(kind) = ctx.data(|d| d.get_temp::<String>(key.with("download-kind"))) else {
+        return;
+    };
+    let from = key.with("moved-from");
+    match ctx.data(|d| d.get_temp::<Pos2>(from)) {
+        None => {
+            ctx.data_mut(|d| d.insert_temp(from, at));
+        }
+        Some(was) if (at - was).length() >= MOVED_PX => {
+            ctx.data_mut(|d| d.insert_temp(from, at));
+            remember_place(ctx, &kind, at);
+            Stack::moved(ctx, key, at);
+        }
+        Some(_) => {}
+    }
+}
+
+/// [`note_download_window_at`] for the window of viewport `vid`, where the system says it is.
+/// On Windows not while `keep_placed` still places it (its own moves aren't the user's).
+fn follow_download_window(ctx: &egui::Context, vid: ViewportId, key: egui::Id) {
+    if ctx
+        .data(|d| d.get_temp::<String>(key.with("download-kind")))
+        .is_none()
+    {
+        return;
+    }
+    #[cfg(windows)]
+    if !crate::offscreen()
+        && ctx.data(|d| d.get_temp::<u32>(key.with("placed-after")).unwrap_or(0))
+            < PLACED_AFTER_SHOWN
+    {
+        return;
+    }
+    // Minimized, Windows puts a window at -32000: not a place.
+    let at = ctx.input_for(vid, |i| {
+        let v = i.viewport();
+        if v.minimized == Some(true) {
+            return None;
+        }
+        v.outer_rect
+            .map(|r| (r.min.to_vec2() * i.pixels_per_point).to_pos2().round())
+    });
+    // Where the system doesn't say where windows are (Wayland), nothing is remembered.
+    if let Some(at) = at.filter(|at| at.x > -30000.0 && at.y > -30000.0) {
+        note_download_window_at(ctx, key, at);
+    }
+}
+
 /// The main window's outer rect as last published, in screen pixels.
 fn main_rect_px(ctx: &egui::Context) -> Option<egui::Rect> {
     ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique(MAIN_RECT_PX)))
@@ -81,17 +193,24 @@ fn main_rect(ctx: &egui::Context) -> Option<egui::Rect> {
 /// screen a new window opens on (the primary), not the main window's, which put a dialog of a
 /// main window on a screen of another scale out of sight (#1311).
 ///
-/// A download window (`stack`: a progress window, Download complete) opens instead in the stack
-/// of those open, in a corner of the main window's screen ([`Stack`]); `stack` is how much
-/// taller it may grow while open (a progress window's details), room kept for it. Unless the
-/// stack is turned off in Options ([`publish_stacking`]): then it opens as the others do.
+/// A download window (`download`: its kind, a progress window's or Download complete's, and how
+/// much taller it may grow while open, a progress window's details) opens instead in the stack
+/// of those open, in a corner of the main window's screen ([`Stack`]), room kept for that.
+/// Unless the stack is turned off in Options ([`publish_stacking`]): then it opens as the others
+/// do. Either way, a kind of window the user moved opens where they last moved one (#2728).
 pub fn place(
     ctx: &egui::Context,
     key: egui::Id,
     client: [f32; 2],
-    stack: Option<f32>,
+    download: Option<(&str, f32)>,
 ) -> Option<Pos2> {
-    let stack = stack.filter(|_| stacking(ctx));
+    if let Some((kind, _)) = download {
+        ctx.data_mut(|d| d.insert_temp(key.with("download-kind"), kind.to_owned()));
+    }
+    let remembered = download.and_then(|(kind, _)| remembered_place(ctx, kind));
+    let stack = download
+        .map(|(_, grow)| grow)
+        .filter(|_| stacking(ctx) || remembered.is_some());
     let zoom = ctx.zoom_factor();
     if let Some((p, z)) = ctx.data(|d| d.get_temp::<(Pos2, f32)>(key))
         && z == zoom
@@ -114,7 +233,7 @@ pub fn place(
     let whole = vec2(client[0], client[1]) + crate::scale::frame(ctx);
     if let Some(grow) = stack {
         ctx.data_mut(|d| d.insert_temp(key.with("stack-grow"), grow));
-        p = Stack::open(ctx, key, p, whole + vec2(0.0, grow), area);
+        p = Stack::open(ctx, key, p, whole + vec2(0.0, grow), area, remembered);
     } else if let Some(area) = area {
         p = crate::scale::keep_inside(p, whole, area).round();
     }
@@ -128,6 +247,9 @@ pub fn forget_place(ctx: &egui::Context, key: egui::Id) {
         d.remove::<egui::Rect>(key.with("main-px"));
         d.remove::<f32>(key.with("stack-grow"));
         d.remove::<egui::Vec2>(key.with("stack-estimate"));
+        d.remove::<String>(key.with("download-kind"));
+        d.remove::<Pos2>(key.with("moved-from"));
+        d.remove::<bool>(key.with("remembered"));
     });
     Stack::close(ctx, key);
 }
@@ -220,6 +342,14 @@ impl Stack {
         }
     }
 
+    /// Window `key` was moved by the user to `at` (screen pixels): its place follows it, its size
+    /// (and the room it may grow into) kept, so the place it left is free for the next one.
+    fn moved(ctx: &egui::Context, key: egui::Id, at: Pos2) {
+        if let Some((_, r, _)) = Self::get(ctx).0.into_iter().find(|(k, _, _)| *k == key) {
+            Self::hold(ctx, key, egui::Rect::from_min_size(at, r.size()));
+        }
+    }
+
     fn close(ctx: &egui::Context, key: egui::Id) {
         let mut stack = Self::get(ctx);
         let before = stack.0.len();
@@ -240,7 +370,8 @@ impl Stack {
     }
 
     /// Where download window `key`, of `whole` points with its frame (and the room it may grow
-    /// into), opens, in points: in the stack in the work `area` (points) when it is known, else
+    /// into), opens, in points: where the user last moved a window of its kind (`remembered`,
+    /// screen pixels, #2728), else in the stack in the work `area` (points) when it is known, else
     /// cascaded from `centred`, its place without the others.
     fn open(
         ctx: &egui::Context,
@@ -248,6 +379,7 @@ impl Stack {
         centred: Pos2,
         whole: egui::Vec2,
         area: Option<egui::Rect>,
+        remembered: Option<Pos2>,
     ) -> Pos2 {
         let ppp = ctx.pixels_per_point();
         let rtl = crate::i18n::rtl();
@@ -258,6 +390,25 @@ impl Stack {
         let estimate = whole * ppp;
         ctx.data_mut(|d| d.insert_temp(key.with("stack-estimate"), estimate));
         let size = (estimate - Self::excess(ctx, estimate)).max(estimate / 2.0);
+        // Where the user moved the last one: there, a step further for each one there already
+        // (several downloads at once), inside the work area of the screen it is on.
+        if let Some(at) = remembered {
+            let mut at = crate::scale::cascaded(at, &taken, (CASCADE_STEP * ppp).round(), rtl);
+            if let Some(area) = crate::scale::work_area(ctx, at / ppp) {
+                let area = egui::Rect::from_min_max(area.min * ppp, area.max * ppp);
+                // The window itself inside it, not the room kept for its details: it opens
+                // where it was put.
+                let grow = ctx
+                    .data(|d| d.get_temp::<f32>(key.with("stack-grow")))
+                    .unwrap_or(0.0)
+                    * ppp;
+                let own = vec2(size.x, (size.y - grow).max(size.y / 2.0));
+                at = crate::scale::keep_inside(at, own, area).round();
+            }
+            ctx.data_mut(|d| d.insert_temp(key.with("remembered"), true));
+            Self::hold(ctx, key, egui::Rect::from_min_size(at, size));
+            return at / ppp;
+        }
         // A download's Download complete in the place of its progress window, which closes as it
         // opens ([`stack_after`]): not in a place of its own beside it, left empty a moment later.
         let before = ctx
@@ -297,14 +448,16 @@ impl Stack {
     /// Windows: download window `key` measured at `at` (screen pixels) once the system framed it
     /// at its real size, on the screen with the work area `work`: where it belongs, in the corner
     /// of the place `place` gave it when it still fits there at that size (with the room it may
-    /// grow into), else its place in the stack again at that size. None when it isn't a download
-    /// window.
+    /// grow into), else its place in the stack again at that size; one opened where the user last
+    /// moved one of its kind stays there, on its own screen of `screens`. None when it isn't a
+    /// download window.
     #[cfg(windows)]
     fn settle(
         ctx: &egui::Context,
         key: egui::Id,
         at: egui::Rect,
         work: egui::Rect,
+        screens: &[crate::scale::Screen],
     ) -> Option<Pos2> {
         let held = Self::held(ctx, key)?;
         let grow = ctx
@@ -331,6 +484,21 @@ impl Stack {
                     found.push((estimate.x.round() as i32, excess));
                 });
             }
+        }
+        // Where the user last moved one of its kind (#2728): kept there at its real size, inside
+        // the work area of the screen it is on (the window itself; not the room for its details).
+        if ctx
+            .data(|d| d.get_temp::<bool>(key.with("remembered")))
+            .unwrap_or(false)
+        {
+            let own = egui::Rect::from_min_size(held.min, at.size());
+            let p = crate::scale::screen_of(own, screens)
+                .map_or(held.min, |s| {
+                    crate::scale::keep_inside(held.min, at.size(), s.work)
+                })
+                .round();
+            Self::hold(ctx, key, egui::Rect::from_min_size(p, size));
+            return Some(p);
         }
         let there = egui::Rect::from_min_size(corner, size);
         let ppp = ctx.pixels_per_point();
@@ -470,7 +638,7 @@ fn keep_placed(ctx: &egui::Context, key: egui::Id, title: &str, shown: bool) {
     // A download window: its place in the stack, on the main window's screen (#3020).
     let stacked = main
         .and_then(|m| crate::scale::screen_of(m, &screens))
-        .and_then(|s| Stack::settle(ctx, key, at, s.work));
+        .and_then(|s| Stack::settle(ctx, key, at, s.work, &screens));
     let want = stacked.unwrap_or_else(|| {
         main.map_or(at.min, |m| {
             crate::scale::centred_on(m.translate(step), at.size(), &screens)
@@ -654,6 +822,10 @@ pub fn keep_theme(
     let _ = activate;
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = front_key;
+    // A download window moved by the user: its kind opens there next time (#2728).
+    if shown {
+        follow_download_window(ctx, vid, key);
+    }
     // Belt and braces, once per window and theme (until the window is found): asked every frame,
     // the window's thread waited on DWM, or on a busy window of this process while looking for
     // its own, in a stalled system (#633, #583).
@@ -1132,7 +1304,8 @@ fn dialog_window<T>(
     // Its place in the cascade (#1741), for `place` and `keep_placed`.
     ctx.data_mut(|d| d.insert_temp(key.with("cascade"), nth.cascade()));
     // A download's notice opens in the stack of download windows (#3020).
-    let stack = matches!(kind, Kind::Notice { stacked: true, .. }).then_some(0.0);
+    let stack =
+        matches!(kind, Kind::Notice { stacked: true, .. }).then(|| (download_kind(id), 0.0));
     if let Some(p) = place(ctx, key, shown, stack) {
         builder = builder.with_position(p);
     }
@@ -9844,13 +10017,13 @@ mod tests {
                 &ctx,
                 egui::Id::unique("stack-test-a"),
                 [548.0, 412.0],
-                Some(0.0),
+                Some(("progress", 0.0)),
             );
             let b = place(
                 &ctx,
                 egui::Id::unique("stack-test-b"),
                 [548.0, 412.0],
-                Some(0.0),
+                Some(("progress", 0.0)),
             );
             (a.unwrap(), b.unwrap())
         };
@@ -9865,6 +10038,72 @@ mod tests {
             (centred, centred),
             "off: over the main window, as before"
         );
+    }
+
+    /// #2728: a download window the user moved: the next window of its kind opens where they
+    /// moved it (a step further for each one there already), stacked or not, after a restart too;
+    /// a kind never moved still opens in the stack.
+    #[test]
+    fn a_download_window_opens_where_the_user_last_moved_one() {
+        let main = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(800.0, 600.0));
+        let fresh = |stack: bool| {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(MAIN_RECT), (main, 1.0_f32)));
+            publish_stacking(&ctx, stack);
+            ctx
+        };
+        let progress = |ctx: &egui::Context, name: &str| {
+            place(
+                ctx,
+                egui::Id::unique(name),
+                [548.0, 412.0],
+                Some(("progress", 0.0)),
+            )
+            .unwrap()
+        };
+        let ctx = fresh(true);
+        let a = egui::Id::unique("moved-test-a");
+        let first = progress(&ctx, "moved-test-a");
+        // Shown where MDM put it, then moved by the user (screen pixels; the scale is 1 here).
+        note_download_window_at(&ctx, a, first);
+        let moved = egui::pos2(180.0, 120.0);
+        note_download_window_at(&ctx, a, moved);
+        forget_place(&ctx, a);
+        let next = progress(&ctx, "moved-test-b");
+        assert_eq!(
+            next, moved,
+            "the next progress window opens where the last was moved to"
+        );
+        let along = progress(&ctx, "moved-test-c");
+        assert_eq!(
+            along,
+            moved + vec2(CASCADE_STEP, CASCADE_STEP),
+            "one opened beside it a step further, not over it"
+        );
+        let done = place(
+            &ctx,
+            egui::Id::unique("moved-test-d"),
+            [455.0, 215.0],
+            Some(("complete", 0.0)),
+        )
+        .unwrap();
+        assert_ne!(
+            done, moved,
+            "Download complete was never moved: its own place"
+        );
+        assert_eq!(
+            moved_download_places(&ctx),
+            Some(vec![("progress".to_owned(), [180, 120])]),
+            "for the settings"
+        );
+        assert_eq!(moved_download_places(&ctx), None, "once per move");
+        // The stack turned off, and after a restart (the settings' places given again).
+        let ctx = fresh(false);
+        seed_download_places(&ctx, &[("progress".to_owned(), [180, 120])]);
+        assert_eq!(progress(&ctx, "moved-test-e"), moved);
+        // Its kind from its id: a download's number isn't part of it.
+        assert_eq!(download_kind("complete-12"), "complete");
+        assert_eq!(download_kind("group-done-3"), "group-done");
     }
 
     /// #2848: a window the user resized follows its least size both ways, what the user added
