@@ -2982,14 +2982,15 @@ mod tests {
         assert!(proxy_arg("socks5://", None).is_err());
     }
 
-    /// #1778: `get` and `resume` ask a site as the app does: its rule's headers, User-Agent and
-    /// browser-like connection, its exception's number of connections; what the command line
-    /// gives wins.
+    /// A download learns a server's own limit on connections, as in the app.
     #[test]
     fn a_download_learns_the_servers_connection_limit() {
         assert!(opts(8).host_limits.is_some());
     }
 
+    /// #1778: `get` and `resume` ask a site as the app does: its rule's headers, User-Agent and
+    /// browser-like connection, its exception's number of connections; what the command line
+    /// gives wins.
     #[test]
     fn the_apps_site_rules_apply_where_the_command_line_is_silent() {
         let sites = SiteRules {
