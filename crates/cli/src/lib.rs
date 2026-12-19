@@ -2539,6 +2539,9 @@ fn opts(connections: u32) -> Options {
         max_connections: connections,
         agent_fallback: Some(mdm_engine::agent::IE11_USER_AGENT.to_owned()),
         own_agent: Some(mdm_engine::agent::OWN_USER_AGENT.to_owned()),
+        // A server's own limit on connections is learned, as in the app; without it the refused
+        // ones keep asking for the whole download.
+        host_limits: Some(Default::default()),
         ..net_opts()
     }
 }
@@ -2982,6 +2985,11 @@ mod tests {
     /// #1778: `get` and `resume` ask a site as the app does: its rule's headers, User-Agent and
     /// browser-like connection, its exception's number of connections; what the command line
     /// gives wins.
+    #[test]
+    fn a_download_learns_the_servers_connection_limit() {
+        assert!(opts(8).host_limits.is_some());
+    }
+
     #[test]
     fn the_apps_site_rules_apply_where_the_command_line_is_silent() {
         let sites = SiteRules {
