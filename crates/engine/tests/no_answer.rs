@@ -137,6 +137,110 @@ async fn a_user_agent_chosen_is_kept() {
     assert!(log.iter().all(|e| e.outcome == DROPPED), "{log:?}");
 }
 
+/// A lab server whose site is remembered under MDM's own name, as after a real first download
+/// there; then `faults` are what it does from now on, its log empty.
+async fn remembered_then(faults: &str) -> LabServer {
+    let s = server("drop_browsers=1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = s.url("/gen/64K/first.bin?seed=6");
+    let out = start(&url, HeaderMap::new(), dir.path(), opts())
+        .wait()
+        .await;
+    out.expect("its own name gets through");
+    assert!(own_for(&url.parse().unwrap()), "remembered");
+    settled_log(&s).await;
+    s.set_faults(Faults::parse(faults).unwrap());
+    s.clear_log();
+    s
+}
+
+/// Who asked and what came of it, request by request.
+fn asked(log: &[LogEntry]) -> Vec<(&str, &str)> {
+    let name = |e: &LogEntry| match e.user_agent.as_deref() {
+        Some(OWN_USER_AGENT) => "own",
+        Some(FIREFOX) => "given",
+        _ => "other",
+    };
+    log.iter().map(|e| (name(e), e.outcome.as_str())).collect()
+}
+
+/// A remembered own name refused (403) or cut off later: the site is forgotten and asked once
+/// more as the download was given, which gets the file.
+#[tokio::test]
+async fn a_remembered_name_turned_away_is_forgotten_and_asked_as_given() {
+    for (faults, fault) in [
+        ("refuse_agent=MisterDownloadManager", "fault:refuse_agent"),
+        ("drop_agent=MisterDownloadManager", "fault:drop_agent"),
+    ] {
+        let s = remembered_then(faults).await;
+        let url = s.url("/gen/3M/again.bin?seed=7");
+        let dir = tempfile::tempdir().unwrap();
+        let out = start(&url, HeaderMap::new(), dir.path(), opts())
+            .wait()
+            .await;
+        same_content(&out.expect(faults).path, 7, 3 << 20);
+        let log = settled_log(&s).await;
+        let who = asked(&log);
+        assert_eq!(who[0], ("own", fault), "{log:?}");
+        assert!(who.len() > 1, "{log:?}");
+        assert!(who[1..].iter().all(|(n, _)| *n == "given"), "{log:?}");
+        assert!(!own_for(&url.parse().unwrap()), "{faults}: forgotten");
+
+        // A look does the same: one request more, no other.
+        let s = remembered_then(faults).await;
+        let url: url::Url = s.url("/gen/1M/look.bin?seed=8").parse().unwrap();
+        let info = mdm_engine::probe(url.clone(), HeaderMap::new(), &opts())
+            .await
+            .expect(faults);
+        assert_eq!(info.size, Some(1 << 20));
+        let log = settled_log(&s).await;
+        let who = asked(&log);
+        assert_eq!(who.len(), 2, "{log:?}");
+        assert_eq!((who[0], who[1].0), (("own", fault), "given"), "{log:?}");
+        assert!(!own_for(&url), "{faults}: forgotten");
+    }
+}
+
+/// Turned away as given too: that answer stands, and no other name is asked with, not even the
+/// one kept for a refused browser (`agent_fallback`).
+#[tokio::test]
+async fn turned_away_as_given_too_the_answer_stands() {
+    let opts = Options {
+        max_retries: 0,
+        agent_fallback: Some("Another/1.0".to_owned()),
+        ..opts()
+    };
+    let refused = "refuse_agent=/";
+    let cut = "drop_browsers=1&drop_agent=MisterDownloadManager";
+    for (faults, own, given) in [
+        (refused, "fault:refuse_agent", "fault:refuse_agent"),
+        (cut, "fault:drop_agent", DROPPED),
+    ] {
+        let told = |e: &Error| match faults == refused {
+            true => matches!(e, Error::Status(s) if s.as_u16() == 403),
+            false => matches!(e, Error::Http(_)),
+        };
+        let s = remembered_then(faults).await;
+        let url = s.url("/gen/64K/no.bin?seed=9");
+        let dir = tempfile::tempdir().unwrap();
+        let out = start(&url, HeaderMap::new(), dir.path(), opts.clone())
+            .wait()
+            .await;
+        assert!(matches!(&out, Err(e) if told(e)), "{faults}: {out:?}");
+        let log = settled_log(&s).await;
+        assert_eq!(asked(&log), [("own", own), ("given", given)], "{log:?}");
+        assert!(!own_for(&url.parse().unwrap()), "{faults}: forgotten");
+
+        let s = remembered_then(faults).await;
+        let url: url::Url = s.url("/gen/64K/no.bin?seed=9").parse().unwrap();
+        let out = mdm_engine::probe(url.clone(), HeaderMap::new(), &opts).await;
+        assert!(matches!(&out, Err(e) if told(e)), "{faults}: {out:?}");
+        let log = settled_log(&s).await;
+        assert_eq!(asked(&log), [("own", own), ("given", given)], "{log:?}");
+        assert!(!own_for(&url), "{faults}: forgotten");
+    }
+}
+
 /// Reads a request's head from `c`: its bytes.
 async fn head(c: &mut TcpStream) -> Vec<u8> {
     let mut got = Vec::new();

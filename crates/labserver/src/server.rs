@@ -909,6 +909,7 @@ GET|HEAD /gen/{size}[/{name}]?seed=N&<file params>&<faults>   size: 12345, 64K, 
                    say what they are through: 403 with cf-mitigated: challenge (SourceForge's, #1422)
     drop_browsers=1    the connection of a request whose User-Agent has Mozilla/ closes before any
                    answer (Hetzner's speed test files, #3470)
+    drop_agent=TEXT    the same when the User-Agent contains TEXT
     js_challenge=MS  a bot check passed by running its script (Cloudflare's "Just a moment...",
                    #1494): 403 with cf-mitigated: challenge and a page whose script, after MS ms,
                    sets the cookie mdm_lab_clearance=1 and loads the address again; with that
@@ -2057,10 +2058,18 @@ pub(crate) async fn serve(
         .user_agent
         .as_deref()
         .is_some_and(|ua| ua.contains("Mozilla/"));
-    if f.drop_browsers == Some(true) && a_browsers_name {
-        shared.record(entry, 0, "fault:drop_browsers");
+    let drop_agent = f.drop_agent.as_deref().is_some_and(|text| {
+        let agent = entry.user_agent.as_deref();
+        agent.is_some_and(|ua| ua.contains(text))
+    });
+    let dropped = match f.drop_browsers == Some(true) && a_browsers_name {
+        true => Some("fault:drop_browsers"),
+        false => drop_agent.then_some("fault:drop_agent"),
+    };
+    if let Some(fault) = dropped {
+        shared.record(entry, 0, fault);
         // A body that fails at once: hyper closes the connection before it sends the headers.
-        let cut = Err::<Bytes, _>(io::Error::other("fault: drop_browsers"));
+        let cut = Err::<Bytes, _>(io::Error::other(fault));
         return Response::new(Body::from_stream(futures::stream::iter([cut])));
     }
     // SourceForge's (#1422): a browser's name on whatever connection, refused.

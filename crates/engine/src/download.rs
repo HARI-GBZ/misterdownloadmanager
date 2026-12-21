@@ -1633,7 +1633,10 @@ async fn probe_kept_with(
         (head, body, Some(b), headers, took)
     } else {
         let own_name = match unlocked.is_none() {
-            true => OwnName::new(first_opts, &target, &headers, &as_get, &seen, None)?,
+            true => {
+                let given = as_own.is_some().then_some(opts);
+                OwnName::new(first_opts, given, &target, &headers, &as_get, &seen, None)?
+            }
             false => None,
         };
         let ask = || {
@@ -1644,12 +1647,15 @@ async fn probe_kept_with(
         let (mut asked, mut by) = ask().await;
         // #3470: cut off without an answer, a look asks again too: only the second time tells a
         // server that closes on browsers from a network that lost a connection.
-        if own_name.is_some() && matches!(&asked, Err(e) if cut_off(e)) {
+        // Not after a remembered name was given up: the address was asked once more already.
+        if own_name.as_ref().is_some_and(|o| !o.given) && matches!(&asked, Err(e) if cut_off(e)) {
             (asked, by) = ask().await;
         }
-        if let Some((_, through)) = own_name.and_then(OwnName::through) {
-            client = through;
-            own_agent = own.clone();
+        let through = own_name.and_then(OwnName::through);
+        let first_opts = through.as_ref().map_or(first_opts, |(o, _)| o);
+        if let Some((o, through)) = &through {
+            client = through.clone();
+            own_agent = own.clone().filter(|own| *own == o.user_agent);
         }
         // #1660: a 403 that may be this IP family's is asked once over the other one, as the
         // download's first request is (`FirstAsk::at`).
@@ -3372,19 +3378,22 @@ async fn run_fresh(
             // #1422: a site whose bot check let only MDM's own name through earlier this
             // session is asked so at once, not refused twice more first.
             let own = own_agent(&opts, &asked).filter(|_| unlocked.is_none());
+            // The options as given, while the remembered name stands in for theirs.
+            let mut given = None;
             if let Some(own) = own.clone().filter(|_| crate::agent::own_for(&target)) {
                 shared.event(format!(
-                    "{}: its bot check let only Mister Download Manager's own name through \
-                     earlier; asking so",
+                    "{}: answered Mister Download Manager under its own name earlier; asking so",
                     target.host_str().unwrap_or("?"),
                 ));
+                given = Some(opts.clone());
                 opts = speaking_own(&opts, own);
                 asked_own = true;
             }
             // Its own name tried already: not once more after the browser-like connection.
             let own_tried = asked_own;
-            let as_given = opts.clone();
+            let mut as_given = opts.clone();
             let ask = FirstAsk {
+                given: given.as_ref(),
                 as_get: &as_get,
                 seen: &seen,
                 expects,
@@ -3408,6 +3417,11 @@ async fn run_fresh(
             }
             let (mut client0, mut first, as_mdm) = ask.at(&mut opts, &target, &asked).await?;
             asked_as_mdm = as_mdm;
+            // The remembered name was given up (`OwnName::given`): nothing below asks under it.
+            if asked_own && own.as_deref() != Some(opts.user_agent.as_str()) {
+                asked_own = false;
+                as_given = opts.clone();
+            }
             // #630: the link refused, where the browser's own download of it ended is asked
             // once, as the link was (the browser's User-Agent first). The link's refusal is
             // the one told if that fails too.
@@ -4100,14 +4114,14 @@ async fn run_resume(
     {
         opts.user_agent = agent;
     }
-    // Only MDM's own name got past the site's bot check (#1422), for this download or for its
-    // site earlier this session: it goes on under it.
+    // Only MDM's own name was answered (#1422, #3470), for this download or for its site earlier
+    // this session: it goes on under it.
     if !saved.browser_like
         && (saved.asked_as_own || crate::agent::own_for(&saved.url))
         && let Some(own) = own_agent(&opts, &headers)
     {
         shared.event(
-            "Going on under Mister Download Manager's own name, as the site's bot check asked",
+            "Going on under Mister Download Manager's own name, which the site answered before",
         );
         opts = speaking_own(&opts, own);
     }
@@ -5475,6 +5489,8 @@ impl Look<'_> {
 
 /// What a download's first request needs besides its address, headers and options.
 struct FirstAsk<'a> {
+    /// The download's options as given, when it asks under a remembered own name instead.
+    given: Option<&'a Options>,
     as_get: &'a AsGet,
     seen: &'a Arc<crate::server::ServerSeen>,
     expects: bool,
@@ -5504,7 +5520,12 @@ impl FirstAsk<'_> {
         let mut client0 = client(opts, url, self.as_get, self.seen)?;
         let own = match self.unlocked {
             true => None,
-            false => OwnName::new(opts, url, headers, self.as_get, self.seen, Some(shared))?,
+            false => {
+                let speaks_own = opts.own_agent.as_deref() == Some(opts.user_agent.as_str());
+                let given = self.given.filter(|_| speaks_own);
+                let (as_get, seen) = (self.as_get, self.seen);
+                OwnName::new(opts, given, url, headers, as_get, seen, Some(shared))?
+            }
         };
         let (first, by) = noting_refuser(first_get(
             &client0,
@@ -6428,9 +6449,14 @@ async fn first_get(
 /// browser without any answer (#3470, Hetzner's speed test files): asked with once, when the
 /// first request was cut off (`cut_off`) for the second time, since a network may lose one
 /// connection by itself.
+///
+/// Or the way back (`given`), for a site remembered under that name: when it is refused (403) or
+/// cut off, the site is forgotten and asked once more as the download was given.
 struct OwnName<'a> {
     opts: Options,
     client: Client,
+    /// The first request goes under the remembered own name; `opts` are the ones as given.
+    given: bool,
     /// The download's event log; none for a look.
     shared: Option<&'a Shared>,
     cuts: AtomicU32,
@@ -6439,29 +6465,41 @@ struct OwnName<'a> {
 
 impl<'a> OwnName<'a> {
     /// None when `opts` speaks under MDM's own name already or under one the user chose
-    /// (`own_agent`), and for a form, which isn't sent once more than it was.
+    /// (`own_agent`), and for a form, which isn't sent once more than it was. With `given`,
+    /// `opts` speak under the remembered own name, and `given` are the download's own: the last
+    /// try, so no other name follows it.
     fn new(
         opts: &Options,
+        given: Option<&Options>,
         url: &Url,
         headers: &HeaderMap,
         as_get: &AsGet,
         seen: &Arc<crate::server::ServerSeen>,
         shared: Option<&'a Shared>,
     ) -> Result<Option<Self>, Error> {
-        let Some(own) = own_agent(opts, headers).filter(|_| opts.post.is_none()) else {
-            return Ok(None);
+        let to = match given {
+            Some(given) => Options {
+                own_agent: None,
+                agent_fallback: None,
+                ..given.clone()
+            },
+            None => match own_agent(opts, headers).filter(|_| opts.post.is_none()) {
+                Some(own) => speaking_own(opts, own),
+                None => return Ok(None),
+            },
         };
-        let opts = speaking_own(opts, own);
         Ok(Some(OwnName {
-            client: client(&opts, url, as_get, seen)?,
-            opts,
+            client: client(&to, url, as_get, seen)?,
+            opts: to,
+            given: given.is_some(),
             shared,
             cuts: AtomicU32::new(0),
             through: AtomicBool::new(false),
         }))
     }
 
-    /// The options and client to go on with, when the server answered MDM's own name.
+    /// The options and client to go on with, when the server answered MDM's own name, or when
+    /// the remembered one was given up.
     fn through(self) -> Option<(Options, Client)> {
         self.through
             .load(Ordering::Relaxed)
@@ -6476,7 +6514,9 @@ impl<'a> OwnName<'a> {
 }
 
 /// `get` at `url` as `opts` say, and once as `own` when that is cut off the second time. The
-/// cut-off stays the error told when its own name fails too.
+/// cut-off stays the error told when its own name fails too. From a remembered own name back to
+/// the options as given (`OwnName::given`): at the first 403 or cut-off, and that answer stands;
+/// the usual retries of a lost connection go on as given.
 async fn get_or_as_own(
     client: &Client,
     url: &Url,
@@ -6499,16 +6539,36 @@ async fn get_or_as_own(
         )
         .await
     };
+    let (client, opts) = match own {
+        Some(own) if own.given && own.through.load(Ordering::Relaxed) => (&own.client, &own.opts),
+        _ => (client, opts),
+    };
     let asked = ask(client, opts).await;
     let (Err(e), Some(own)) = (&asked, own) else {
         return asked;
     };
+    let host = url.host_str().unwrap_or("?");
+    if own.given {
+        if !(cut_off(e) || agent_refused(e)) || own.through.load(Ordering::Relaxed) {
+            return asked;
+        }
+        crate::agent::forget_own(url);
+        // A form isn't sent once more than it was.
+        if own.opts.post.is_some() {
+            return asked;
+        }
+        own.through.store(true, Ordering::Relaxed);
+        own.event(format!(
+            "{host}, asked as Mister Download Manager: {e}; asking once more as {}",
+            own.opts.user_agent
+        ));
+        return ask(&own.client, &own.opts).await;
+    }
     if !cut_off(e) || own.cuts.fetch_add(1, Ordering::Relaxed) != 1 {
         return asked;
     }
-    let host = url.host_str().unwrap_or("?");
     own.event(format!(
-        "{host}: closed the connection twice without an answer; asking once as Mister Download \
+        "{host}: the connection closed twice without an answer; asking once as Mister Download \
          Manager itself ({})",
         own.opts.user_agent
     ));
